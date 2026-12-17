@@ -53,15 +53,31 @@ CATEGORIES = [
 # max_pages можно увеличить для полного сбора всех товаров из категории
 CITY = "Москва"
 PAGE_SIZE = 24          # сайт отдаёт максимум 24 товара на страницу
+# id брендов для фильтрации: id вычисляются вручную из URL сайта при фильтрации по бренду: ?brandobjectid=...
+BRAND_OBJECT_IDS = [39890,57248,53182,54103,226408,31213,31673,1107079,293198,25630,841572,72128,863547,255625]
 DETAILS_TTL_DAYS = 7    # TTL свежести деталей (дни); старше — запрашивать заново
 BATCH_SIZE = 100        # размер батча get_product
 
 BRANDS = ["Ла-кри", "La Roche-Posay","Bioderma","Uriage","Natura Siberica","ICE by NATURA SIBERICA","LIBREDERM","ЦИНОВИТ","Le Santi","VICHY","VOIS","MIXIT","Липобейз","Гельтек"]
 FILTER_DURING_COLLECTION = True
 
-# Команда запуска MCP-сервера (та же, что в opencode.json)
+# Команда запуска MCP-сервера (та же, что в opencode.json).
+# Запускаем локальный форк (соседняя папка) через uvx --from <абсолютный путь>,
+# чтобы не тянуть пакет из git и не зависеть от cwd.
+#
+# Кэш: uvx кэширует сборку (wheel) локальной папки и по умолчанию пересобирает её
+# только при изменении pyproject.toml/setup.py/setup.cfg, поэтому правки в src/
+# (например, новый параметр brand_object_ids) не попадали в уже созданное окружение.
+# Кэш инвалидирует `tool.uv.cache-keys` в pyproject.toml форка (ключ включает
+# pyproject.toml и src/**/*.py), так что --reinstall не нужен: он пересоздавал бы
+# окружение при каждом запуске скрипта. Подстраховка от устаревшей сборки —
+# _assert_brand_filter_supported().
 MCP_COMMAND = "uvx"
-MCP_ARGS = ["--from", "git+https://github.com/SZhukovWork/goldapple-mcp", "goldapple-mcp"]
+MCP_ARGS = [
+    "--from",
+    str(Path(__file__).resolve().parent.parent / "goldapple-mcp"),
+    "goldapple-mcp",
+]
 
 DATA_DIR = Path("./data")
 
@@ -121,6 +137,53 @@ def extract_item(item: dict, category_url: str) -> dict:
     }
 
 
+def _tool_input_schema(tool) -> dict:
+    """inputSchema инструмента из tools/list.
+
+    В mcp>=2.2 (диапазон из docstring) поле модели называется input_schema
+    (на проводе — inputSchema); в mcp 1.x поле называлось inputSchema.
+    """
+    schema = getattr(tool, "input_schema", None)
+    if not isinstance(schema, dict):
+        schema = getattr(tool, "inputSchema", None)
+    return schema if isinstance(schema, dict) else {}
+
+
+async def _assert_brand_filter_supported(session: ClientSession) -> None:
+    """Останавливает запуск, если сервер не знает параметр brand_object_ids.
+
+    uvx кэширует сборку (wheel) локальной папки. Кэш инвалидируется
+    tool.uv.cache-keys в pyproject.toml форка, но если сервер всё же запустился
+    из старой сборки, неизвестный аргумент инструмента молча игнорируется,
+    и возвращается вся категория без фильтра. Поэтому проверяем схему сразу
+    после initialize(), до первого запроса к сайту.
+    """
+    if not BRAND_OBJECT_IDS:
+        return
+    result = await session.list_tools()
+    tool = next((t for t in result.tools if t.name == "browse_category"), None)
+    properties = _tool_input_schema(tool).get("properties") if tool is not None else None
+    if not isinstance(properties, dict) or "brand_object_ids" not in properties:
+        reason = (
+            "инструмент browse_category не объявлен сервером"
+            if tool is None
+            else "в схеме инструмента browse_category нет поля brand_object_ids"
+        )
+        message = (
+            f"MCP-сервер goldapple-mcp не поддерживает фильтр по брендам: {reason}. "
+            "Вероятно, uvx запустил устаревшее окружение (кэш сборки локальной папки "
+            "должен инвалидироваться tool.uv.cache-keys в pyproject.toml форка). "
+            "Выполните `uv cache clean goldapple-mcp`, при необходимости обновите uv "
+            "(uv self update) и проверьте, что в src/goldapple_mcp/server.py локального "
+            "форка у browse_category есть параметр brand_object_ids."
+        )
+        logger.error("[mcp] %s", message)
+        raise RuntimeError(message)
+    logger.info(
+        "[mcp] browse_category: параметр brand_object_ids есть в схеме сервера — фильтр включён"
+    )
+
+
 async def fetch_products() -> list[dict]:
     """Проходит страницы категорий и собирает товары без дублей."""
     params = StdioServerParameters(command=MCP_COMMAND, args=MCP_ARGS, env=server_env())
@@ -135,12 +198,15 @@ async def fetch_products() -> list[dict]:
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
+            # до первого запроса убеждаемся, что сервер поддерживает фильтр по брендам
+            await _assert_brand_filter_supported(session)
 
             for idx, cat in enumerate(CATEGORIES, start=1):
                 url = cat["url"]
                 max_pages = int(cat.get("max_pages", 3))
                 cat_collected = 0
                 category_raw = 0
+                category_total_found = None
                 pages = 0
                 page = 1
 
@@ -151,16 +217,35 @@ async def fetch_products() -> list[dict]:
                     last_exc = None
                     for attempt in (1, 2):
                         try:
-                            res = await session.call_tool(
-                                "browse_category",
-                                {
-                                    "category": url,
-                                    "page": page,
-                                    "limit": PAGE_SIZE,
-                                    "city": CITY,
-                                },
-                            )
+                            tool_args = {
+                                "category": url,
+                                "page": page,
+                                "limit": PAGE_SIZE,
+                                "city": CITY,
+                            }
+                            #if BRAND_OBJECT_IDS:
+                            #    tool_args["brand_object_ids"] = BRAND_OBJECT_IDS
+                            res = await session.call_tool("browse_category", tool_args)
                             data = result_payload(res)
+                            category_total_found = data.get("total_found")
+                            # category_id — для сверки categoryId из DevTools с тем,
+                            # что реально прислал сервер
+                            category_block = data.get("category") or {}
+                            category_id = (
+                                category_block.get("id") if isinstance(category_block, dict) else None
+                            )
+                            # полный список brand_object_ids логируется один раз строкой
+                            # [config] при старте, поэтому здесь он не повторяется
+                            logger.info(
+                                "[browse] category=%s page=%s category_id=%s total_found=%s page_items=%s "
+                                "brand_filter=%s",
+                                url,
+                                page,
+                                category_id,
+                                category_total_found,
+                                len(data.get("items") or []),
+                                "on" if BRAND_OBJECT_IDS else "off",
+                            )
                             page_ok = True
                             break
                         except Exception as exc:
@@ -224,7 +309,12 @@ async def fetch_products() -> list[dict]:
                     page += 1
 
                 logger.info(
-                    "[category] done: %s total_items=%s pages=%s", url, cat_collected, pages
+                    "[category] done: %s total_found=%s collected=%s pages=%s brand_filter=%s",
+                    url,
+                    category_total_found,
+                    cat_collected,
+                    pages,
+                    "on" if BRAND_OBJECT_IDS else "off",
                 )
                 if category_raw < 100:
                     logger.warning(
@@ -522,6 +612,8 @@ async def main() -> None:
     for key in RUN:
         RUN[key] = 0
     errors_by_type.clear()
+
+    logger.info("[config] brand_object_ids=%s (empty = no filter)", BRAND_OBJECT_IDS)
 
     details_only = "--details-only" in sys.argv
 
